@@ -8,7 +8,7 @@
 
 import "dotenv/config";
 
-function require(name: string): string {
+function requireEnv(name: string): string {
   const value = process.env[name];
   if (!value) {
     throw new Error(`Missing required environment variable: ${name}`);
@@ -27,14 +27,14 @@ export const env = {
   // ── Session ────────────────────────────────────────────────────────────────
   // SESSION_SECRET signs the session ID cookie.
   // Use a long, random value (openssl rand -hex 64).
-  SESSION_SECRET: require("SESSION_SECRET"),
+  SESSION_SECRET: requireEnv("SESSION_SECRET"),
 
   // ── Redis (optional — falls back to MemoryStore) ──────────────────────────
   // Format: redis://[:password@]host[:port][/db]
   REDIS_URL: process.env.REDIS_URL ?? null,
 
   // ── OpenAI ─────────────────────────────────────────────────────────────────
-  OPENAI_API_KEY: require("OPENAI_API_KEY"),
+  OPENAI_API_KEY: requireEnv("OPENAI_API_KEY"),
   OPENAI_DEFAULT_MODEL: optional("OPENAI_DEFAULT_MODEL", "gpt-3.5-turbo"),
 
   // ── CORS ───────────────────────────────────────────────────────────────────
