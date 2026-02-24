@@ -17,9 +17,10 @@ A production-ready, full-stack ChatGPT-style application built with **Next.js 14
 9. [Database Schema](#database-schema)
 10. [Getting Started](#getting-started)
 11. [Environment Variables](#environment-variables)
-12. [Security Decisions](#security-decisions)
-13. [Scalability Notes](#scalability-notes)
-14. [Deployment](#deployment)
+12. [Docker Deep Dive](#docker-deep-dive)
+13. [Security Decisions](#security-decisions)
+14. [Scalability Notes](#scalability-notes)
+15. [Deployment](#deployment)
 
 ---
 
@@ -594,6 +595,7 @@ CREATE INDEX idx_messages_conversation_id ON messages(conversation_id, created_a
 - `ON DELETE CASCADE` ensures no orphaned rows when a user or conversation is deleted.
 - WAL mode is enabled for better concurrent read performance.
 - Foreign keys are enforced via `PRAGMA foreign_keys = ON`.
+- `initSchema()` is called at module load time in `database.ts` (not in the app bootstrap function). This ensures tables exist before any other module calls `db.prepare()` at its own module load time — a Node.js module evaluation order requirement.
 
 ---
 
@@ -646,8 +648,15 @@ Open `http://localhost:3000` and register an account.
 
 ```bash
 # Set your OpenAI key in server/.env first
+
+# First run, or after any change to a Dockerfile or next.config.js:
+docker compose up --build
+
+# Subsequent runs (no code changes):
 docker compose up
 ```
+
+> **Important:** Always use `--build` after modifying a `Dockerfile`, `next.config.js`, or any file that is `COPY`-ed during the image build. Without it, Docker reuses the cached image and your changes won't take effect.
 
 ---
 
@@ -670,7 +679,269 @@ All variables live in `server/.env` (copy from `.env.example`).
 
 ---
 
-## Security Decisions
+## Docker Deep Dive
+
+This section explains exactly what every line of every Docker file does and why it was written that way.
+
+### Core concepts you need first
+
+**Image vs Container**
+An *image* is a read-only snapshot — like a class definition. A *container* is a running instance of that image — like an object. `docker compose up --build` builds the images; `docker compose up` starts containers from them.
+
+**Layer caching**
+Every instruction in a Dockerfile (`FROM`, `COPY`, `RUN`, etc.) creates a layer. Docker caches each layer by its content hash. If a layer's inputs haven't changed, Docker reuses the cache and skips re-running that step. This is why dependency installation is always done *before* copying source code — `package.json` changes far less often than `src/`.
+
+**Multi-stage builds**
+A single Dockerfile can have multiple `FROM` blocks, called stages. Each stage starts from a clean slate. The final stage only copies the artifacts it needs from earlier stages. Everything else — the TypeScript compiler, dev dependencies, build cache — is discarded. The resulting image is small and has no unnecessary tooling.
+
+---
+
+### `server/Dockerfile` — line by line
+
+```dockerfile
+FROM node:20-alpine AS base
+WORKDIR /app
+```
+
+- `node:20-alpine` — Node 20 on Alpine Linux. Alpine is a minimal Linux distro (~5 MB vs ~150 MB for Debian). It has `sh`, `apk`, and not much else — keeps the image small.
+- `AS base` — names this stage `base` so later stages can reference it with `--from=base`.
+- `WORKDIR /app` — all subsequent `COPY`/`RUN` commands execute inside `/app`. Creates the directory if it doesn't exist.
+
+```dockerfile
+FROM base AS deps
+COPY package.json package-lock.json* ./
+RUN npm ci --only=production
+```
+
+- Second stage, also starting from `base`.
+- `COPY package.json package-lock.json* ./` — the `*` makes `package-lock.json` optional (tolerates projects that have neither). Only the manifest files are copied — not source code. This is deliberate: if only `src/` changes, this layer's cache is still valid and `npm ci` is skipped.
+- `npm ci --only=production` — installs exactly what `package-lock.json` specifies (reproducible), skipping `devDependencies`. These are the deps that will run in production.
+
+```dockerfile
+FROM base AS builder
+COPY package.json package-lock.json* ./
+RUN npm ci
+COPY . .
+RUN npm run build
+```
+
+- Third stage. This one installs *all* dependencies (including `typescript`, `ts-node`, etc.) because it needs to compile.
+- `npm ci` without `--only=production` installs devDependencies too.
+- `COPY . .` — copies all source files. Intentionally done *after* `npm ci` so that source-only changes don't invalidate the dependency cache.
+- `npm run build` — runs `tsc`, compiling `src/` → `dist/`.
+
+```dockerfile
+FROM base AS runner
+ENV NODE_ENV=production
+COPY --from=deps /app/node_modules ./node_modules
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/package.json ./package.json
+
+RUN mkdir -p /app/data
+
+EXPOSE 4000
+CMD ["node", "dist/index.js"]
+```
+
+- The *final* stage. Starts clean from `base` — no TypeScript compiler, no devDependencies.
+- `COPY --from=deps` — pulls only the production `node_modules` from the `deps` stage.
+- `COPY --from=builder /app/dist` — pulls only the compiled JavaScript.
+- `RUN mkdir -p /app/data` — pre-creates the directory where SQLite will write its file. Without this, SQLite would fail if the `server_data` volume isn't mounted yet.
+- `EXPOSE 4000` — documents which port the app listens on. Does not actually open the port — that's done in `docker-compose.yml` with `ports:`.
+- `CMD ["node", "dist/index.js"]` — the command that runs when the container starts. Uses the exec form (JSON array) instead of shell form (`CMD node dist/index.js`) so signals like `SIGTERM` go directly to Node, not to a shell wrapper — enabling graceful shutdown.
+
+**Why this three-stage structure?**
+The `deps` and `builder` stages are separate because they install different sets of packages. If you combined them, a source code change would invalidate the `npm ci` cache for the production deps, forcing a full reinstall on every build.
+
+---
+
+### `client/Dockerfile` — line by line
+
+```dockerfile
+FROM node:20-alpine AS base
+WORKDIR /app
+
+FROM base AS deps
+COPY package.json package-lock.json* ./
+RUN npm ci
+```
+
+Same pattern as the server. All deps are installed here (Next.js has no meaningful `--only=production` split at the install stage because the build tooling and runtime are the same package).
+
+```dockerfile
+FROM base AS builder
+ARG INTERNAL_API_URL=http://localhost:4000
+ENV INTERNAL_API_URL=$INTERNAL_API_URL
+COPY --from=deps /app/node_modules ./node_modules
+COPY . .
+RUN npm run build
+```
+
+- `ARG INTERNAL_API_URL=http://localhost:4000` — declares a build-time argument with a default. Build args are only available during the build, not at runtime. They're passed from `docker-compose.yml` using `build.args`.
+- `ENV INTERNAL_API_URL=$INTERNAL_API_URL` — promotes the build arg into an environment variable so `process.env.INTERNAL_API_URL` is readable inside `npm run build` (i.e., inside `next.config.js`).
+- **Why is this necessary?** `output: "standalone"` in `next.config.js` causes Next.js to evaluate `rewrites()` at build time and bake the destination URL into the compiled output. By the time the container is running, the URL is already hard-coded. Runtime environment variables (set via `docker-compose environment:`) arrive too late. The build arg solves this by making the URL available when `npm run build` actually runs.
+
+```dockerfile
+FROM base AS runner
+ENV NODE_ENV=production
+COPY --from=builder /app/.next/standalone ./
+COPY --from=builder /app/.next/static ./.next/static
+COPY --from=builder /app/public ./public
+
+EXPOSE 3000
+CMD ["node", "server.js"]
+```
+
+- `output: "standalone"` in `next.config.js` tells Next.js to produce a self-contained `server.js` with all its dependencies bundled into `.next/standalone`. No `node_modules` directory is needed at runtime.
+- `.next/static` and `public/` are copied separately because standalone mode doesn't include them automatically (they're served as static files).
+- `CMD ["node", "server.js"]` — the standalone output's entry point.
+
+---
+
+### `docker-compose.yml` — service by service
+
+```yaml
+version: "3.9"
+```
+
+Specifies the Compose file format version. Version 3.9 supports all modern features including `healthcheck`, `depends_on` conditions, and named volumes.
+
+---
+
+#### Redis service
+
+```yaml
+redis:
+  image: redis:7-alpine
+  restart: unless-stopped
+  ports:
+    - "6379:6379"
+  volumes:
+    - redis_data:/data
+  command: redis-server --appendonly yes
+  healthcheck:
+    test: ["CMD", "redis-cli", "ping"]
+    interval: 10s
+    timeout: 5s
+    retries: 5
+```
+
+- `image: redis:7-alpine` — uses a pre-built image from Docker Hub. No `build:` block needed.
+- `restart: unless-stopped` — Docker restarts this container automatically if it crashes, but not if you explicitly stop it with `docker compose stop`.
+- `ports: "6379:6379"` — maps host port 6379 to container port 6379. Format is `"host:container"`. This exposes Redis to your host machine (useful for debugging with `redis-cli` locally). If you don't need that, you can remove `ports` — services on the same Docker network can reach each other by service name regardless.
+- `volumes: redis_data:/data` — mounts the named volume `redis_data` at `/data` inside the container. Redis with `--appendonly yes` writes its persistence file there. Named volumes live on the Docker host and survive container restarts and removals.
+- `command: redis-server --appendonly yes` — overrides the default `CMD` from the Redis image to enable AOF (Append-Only File) persistence. Without this, all session data is lost on restart.
+- `healthcheck` — Docker periodically runs `redis-cli ping`. Until it succeeds, the container's health is `starting`. Other services can use `condition: service_healthy` to wait for it.
+
+---
+
+#### Server service
+
+```yaml
+server:
+  build:
+    context: ./server
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  depends_on:
+    redis:
+      condition: service_healthy
+  env_file:
+    - ./server/.env
+  environment:
+    REDIS_URL: redis://redis:6379
+    NODE_ENV: development
+  ports:
+    - "4000:4000"
+  volumes:
+    - ./server/src:/app/src
+    - server_data:/app/data
+  healthcheck:
+    test: ["CMD", "curl", "-f", "http://localhost:4000/api/health"]
+    interval: 30s
+    timeout: 10s
+    retries: 3
+```
+
+- `build.context: ./server` — the build context is the `server/` directory. All `COPY` instructions in the Dockerfile are relative to this directory.
+- `depends_on: redis: condition: service_healthy` — Docker won't start the server container until Redis has passed its healthcheck. Without this, the server might try to connect to Redis before it's ready.
+- `env_file: ./server/.env` — loads environment variables from the file. Values here are available as `process.env.X` in the running container.
+- `environment:` — individual overrides. These take precedence over `env_file` if the same key appears in both. `REDIS_URL: redis://redis:6379` is set here (not in `.env`) because the hostname `redis` only makes sense inside Docker's network — it would break local development if it were in the `.env` file.
+- **Container DNS:** Inside a Docker Compose network, every service name becomes a hostname. `redis://redis:6379` resolves to the Redis container's IP automatically. This is why you can't use `localhost` for cross-service communication — `localhost` always refers to the current container.
+- `volumes: ./server/src:/app/src` — a *bind mount*. Maps the host's `./server/src` directory directly into the container at `/app/src`. Changes to source files on the host are instantly visible inside the container, enabling hot-reload. Only useful in development.
+- `volumes: server_data:/app/data` — named volume for the SQLite database file. Persists the database across container restarts.
+
+---
+
+#### Client service
+
+```yaml
+client:
+  build:
+    context: ./client
+    dockerfile: Dockerfile
+    args:
+      INTERNAL_API_URL: http://server:4000
+  restart: unless-stopped
+  depends_on:
+    - server
+  env_file:
+    - ./client/.env.local
+  environment:
+    NEXT_PUBLIC_API_URL: http://localhost:4000
+    NEXT_PUBLIC_SOCKET_URL: http://localhost:4000
+    INTERNAL_API_URL: http://server:4000
+  ports:
+    - "3000:3000"
+```
+
+- `build.args: INTERNAL_API_URL: http://server:4000` — passes the build arg to the Dockerfile. The Next.js build uses this to bake `http://server:4000` (container DNS name) into the rewrite proxy destination.
+- `environment: NEXT_PUBLIC_API_URL: http://localhost:4000` — a `NEXT_PUBLIC_` variable. The `NEXT_PUBLIC_` prefix tells Next.js to embed this into client-side JavaScript bundles at build time (it becomes a literal string in the browser bundle). The browser uses `localhost:4000` because from the browser's perspective, the server is reachable at `localhost:4000` via the port mapping.
+- **The two-URL pattern:**
+  - `INTERNAL_API_URL: http://server:4000` — used by Next.js's *server-side* rewrite proxy (container → container, evaluated at build time, baked in via build arg).
+  - `NEXT_PUBLIC_API_URL: http://localhost:4000` — used by browser-side code (Socket.io connection URL, evaluated in the user's browser).
+- `depends_on: - server` — simple dependency (no health condition). Compose starts the client after the server container *starts*, not after it's ready. This is acceptable because the client just proxies API requests — if the server isn't ready yet the proxied request will fail and the browser will retry.
+
+---
+
+#### Volumes
+
+```yaml
+volumes:
+  redis_data:
+  server_data:
+```
+
+Declares the two named volumes. Without this block, Docker Compose would error if a service references a named volume that hasn't been declared. Named volumes are managed by Docker (stored under `/var/lib/docker/volumes/` on Linux) and persist until explicitly deleted with `docker volume rm` or `docker compose down -v`.
+
+---
+
+### The networking picture
+
+Docker Compose automatically creates a bridge network and attaches all services to it. Each service gets a DNS entry equal to its service name:
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│  Docker bridge network: gpt-clone_default                   │
+│                                                             │
+│  redis   → 172.18.0.2   (reachable as "redis")             │
+│  server  → 172.18.0.3   (reachable as "server")            │
+│  client  → 172.18.0.4   (reachable as "client")            │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘
+         │                    │                    │
+    6379:6379            4000:4000            3000:3000
+         │                    │                    │
+    ─────────────────── Host machine ──────────────────────
+         │                    │                    │
+   localhost:6379       localhost:4000       localhost:3000
+                              │                    │
+                           Browser              Browser
+```
+
+Cross-container calls use service names (`redis`, `server`). Host-to-container calls use `localhost` with the mapped port. Browser-to-container calls also use `localhost` because the browser runs on the host.
+
+---
 
 ### Passwords
 - Hashed with bcrypt, cost factor 12 (~250ms per hash — slow enough to deter brute force)
