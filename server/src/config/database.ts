@@ -37,6 +37,7 @@ db.pragma("foreign_keys = ON");
 // ---------------------------------------------------------------------------
 // We use a single transaction so the schema is applied atomically.
 // Running this on every startup is safe because of IF NOT EXISTS guards.
+// Called immediately below so tables exist before any module calls db.prepare().
 export function initSchema(): void {
   db.exec(`
     -- ── users ───────────────────────────────────────────────────────────────
@@ -86,3 +87,6 @@ export function initSchema(): void {
 
   console.log("[DB] Schema initialised.");
 }
+
+// Run immediately so every module that imports `db` sees the full schema.
+initSchema();

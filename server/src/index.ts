@@ -7,7 +7,6 @@
 
 import http from "http";
 import { env } from "./config/env";
-import { initSchema } from "./config/database";
 import { createApp } from "./app";
 import { createSocketServer } from "./socket/socketServer";
 
@@ -15,8 +14,8 @@ import { createSocketServer } from "./socket/socketServer";
 // (env.ts throws in its module-level code)
 
 async function bootstrap() {
-  // 1. Initialise DB schema (idempotent — safe to run every startup)
-  initSchema();
+  // DB schema is initialised by database.ts at import time (before any
+  // module calls db.prepare()), so no explicit call needed here.
 
   // 2. Create Express app
   const app = createApp();
