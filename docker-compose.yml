@@ -58,6 +58,8 @@ services:
     build:
       context: ./client
       dockerfile: Dockerfile
+      args:
+        INTERNAL_API_URL: http://server:4000
     restart: unless-stopped
     depends_on:
       - server
